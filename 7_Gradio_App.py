@@ -933,9 +933,38 @@ def main():
         return
     import gradio as gr
     launch_kwargs = {'css': MARKER_INFO_CSS} if int(gr.__version__.split('.')[0]) >= 6 else {}
-    build_app(engine).launch(server_name='127.0.0.1', server_port=args.port,
-                             share=False, inbrowser=not args.no_browser, show_error=True,
-                             **launch_kwargs)
+    
+    # Allow Gradio to serve only generated CSV exports.
+    # Do not expose the entire Phase 2 dataset directory.
+    export_dir = engine.output_dir / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+       
+    # Allow Gradio to serve generated files from both workflows.
+    # Restrict file access to the exports and uploads folders.
+    allowed_dirs = [
+        engine.output_dir / "exports",
+        engine.output_dir / "uploads",
+    ]
+
+    # Ensure both output directories exist.
+    for directory in allowed_dirs:
+        directory.mkdir(parents=True, exist_ok=True)
+
+    # Launch the Gradio application with explicit file permissions.
+    build_app(engine).launch(
+        server_name="127.0.0.1",
+        server_port=args.port,
+        share=False,
+        inbrowser=not args.no_browser,
+        show_error=True,
+        allowed_paths=[
+            str(directory.resolve())
+            for directory in allowed_dirs
+        ],
+        **launch_kwargs
+    )
+
 
 
 if __name__ == '__main__':
