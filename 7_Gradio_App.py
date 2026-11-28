@@ -10,7 +10,6 @@ into the networks at artificially hidden positions. Offline demonstration only.
 """
 
 from __future__ import annotations
-
 import argparse
 import csv
 import json
@@ -20,7 +19,7 @@ import shutil
 import subprocess
 import tempfile
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from PIL import Image, ImageDraw, ImageFont
 
 import matplotlib
@@ -295,6 +294,116 @@ def find_rscript(explicit: str | None = None) -> str | None:
     return None
 
 
+def _resolve_phase2_trial_array(phase2: Path, relative_path: str) -> Path:
+    """Resolve Windows-style trial paths safely within the Phase 2 directory."""
+    relative = PureWindowsPath(str(relative_path))
+    if relative.is_absolute() or '..' in relative.parts or not relative.parts:
+        raise ValueError(f'Unsafe relative trial-array path: {relative_path!r}')
+    absolute = (phase2 / Path(*relative.parts)).resolve()
+    try:
+        absolute.relative_to(phase2.resolve())
+    except ValueError as exc:
+        raise ValueError(f'Trial array is outside Phase 2: {relative_path!r}') from exc
+    return absolute
+
+
+def _restore_demo_validation(phase2: Path, manifest: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """Keep the Phase 3 frozen window IDs and metadata, without assuming a matching current manifest.
+
+    If current Phase 2 splits differ, keep the cases accessible *only for a
+    clearly labelled diagnostic demo*, not as verified independent validation.
+    """
+    frozen_path = phase2 / 'phase3_rebuilt_windows' / 'quick_validation_window_ids.csv'
+    if not frozen_path.is_file():
+        # Explicitly different from the original Phase 3 frozen selection.
+        val = manifest.loc[manifest['split'].eq('val')].sort_values('window_id').head(60).reset_index(drop=True)
+        note = ('**DIAGNOSTIC DEMO ONLY:** Frozen Phase 3 validation CSV is unavailable. '
+                f'Using {len(val)} current-Phase-2 validation windows, not the original fixed selection.')
+        return val, note
+
+    frozen = pd.read_csv(frozen_path)
+    needed = {'window_id', 'trial_id', 'subject_id', 'activity', 'split',
+              'array_relative_path', 'start_frame_index', 'end_frame_index'}
+    if 'window_id' not in frozen.columns or not frozen['window_id'].is_unique:
+        raise ValueError('Frozen Phase 3 validation CSV has missing or duplicated window_id values.')
+    if not needed.issubset(frozen.columns):
+        # An IDs-only CSV is insufficient when current window IDs have changed.
+        missing = sorted(needed - set(frozen.columns))
+        raise ValueError('Frozen Phase 3 validation CSV lacks original metadata '
+                         f'({missing}); cannot reconstruct missing IDs from current Phase 2.')
+    if frozen.empty or not frozen['split'].eq('val').all():
+        raise ValueError('Frozen Phase 3 CSV must contain only saved validation windows.')
+    if frozen[['trial_id', 'start_frame_index', 'end_frame_index']].duplicated().any():
+        raise ValueError('Frozen Phase 3 CSV contains duplicate physical windows.')
+    if not (frozen['end_frame_index'] - frozen['start_frame_index']).eq(120).all():
+        raise ValueError('Frozen Phase 3 windows do not all have 120 frames.')
+
+    # Validate original trial files and frame ranges without changing the saved IDs.
+    array_shapes: dict[Path, tuple[int, ...]] = {}
+    for row in frozen.itertuples(index=False):
+        absolute = _resolve_phase2_trial_array(phase2, row.array_relative_path)
+        if not absolute.is_file():
+            raise FileNotFoundError(f'Frozen Phase 3 trial array not found: {absolute}')
+        if absolute not in array_shapes:
+            array_shapes[absolute] = np.load(absolute, mmap_mode='r', allow_pickle=False).shape
+        shape = array_shapes[absolute]
+        if len(shape) != 3 or shape[-1] != 3:
+            raise ValueError(f'Invalid trial array shape {shape}: {absolute}')
+        if not (0 <= int(row.start_frame_index) < int(row.end_frame_index) <= shape[0]):
+            raise ValueError(f'Frozen window {row.window_id} exceeds available frames in {absolute}')
+
+    # Diagnose physical windows, not window IDs (which may refer to different frames).
+    keys = ['trial_id', 'start_frame_index', 'end_frame_index']
+    reference = manifest[keys + ['subject_id', 'split']].copy()
+    if reference.duplicated(keys).any():
+        raise ValueError('Current Phase 2 manifest contains duplicate trial/frame windows.')
+    comparison = frozen.merge(reference, on=keys, how='left', validate='one_to_one',
+                              suffixes=('_saved', '_current'), indicator=True)
+    present = comparison['_merge'].eq('both')
+    saved_subject = pd.to_numeric(comparison['subject_id_saved'], errors='coerce')
+    current_subject = pd.to_numeric(comparison['subject_id_current'], errors='coerce')
+    subject_mismatch = present & saved_subject.ne(current_subject).fillna(False)
+    if subject_mismatch.any():
+        raise ValueError('Saved validation subjects disagree with Phase 2 for the same trial/frame.')
+    split_mismatch = present & comparison['split_saved'].ne(comparison['split_current']).fillna(False)
+    absent_physical = int((~present).sum())
+    changed_splits = int(split_mismatch.sum())
+
+    val_subjects = set(pd.to_numeric(frozen['subject_id'], errors='raise').astype(int))
+    current_train_subjects = set(pd.to_numeric(
+        manifest.loc[manifest['split'].eq('train'), 'subject_id'], errors='raise').astype(int))
+    current_overlap = sorted(val_subjects & current_train_subjects)
+
+    # Original Phase 3 training selection is a more relevant leak check than
+    # the regenerated current manifest; it still cannot prove checkpoint origin.
+    saved_train_file = phase2 / 'phase3_rebuilt_windows' / 'quick_train_window_ids.csv'
+    saved_train_verified = False
+    if saved_train_file.is_file():
+        saved_train = pd.read_csv(saved_train_file)
+        if {'subject_id', 'split'}.issubset(saved_train.columns):
+            if not saved_train['split'].eq('train').all():
+                raise ValueError('Frozen Phase 3 training CSV includes non-training rows.')
+            original_train_subjects = set(pd.to_numeric(
+                saved_train['subject_id'], errors='raise').astype(int))
+            overlapping_original = sorted(val_subjects & original_train_subjects)
+            if overlapping_original:
+                raise ValueError('Original saved Phase 3 train/validation subjects overlap: '
+                                 f'{overlapping_original}')
+            saved_train_verified = True
+
+    diagnostics = (f'{absent_physical} physical windows absent from current manifest; '
+                   f'{changed_splits} saved windows now assigned to a different split; '
+                   f'validation subjects also in current train: {current_overlap or "none"}.')
+    if absent_physical or changed_splits or current_overlap or not saved_train_verified:
+        note = (f'**DIAGNOSTIC ONLY — frozen Phase 3 cases ({len(frozen)} windows).** '
+                f'Current manifest differs: {diagnostics} '
+                'Checkpoint training provenance and independent-validation status are NOT verified.')
+    else:
+        note = (f'Frozen Phase 3 cases: {len(frozen)} windows. Original saved train/val '
+                'participants are disjoint; checkpoint/data provenance has not been independently audited.')
+    return frozen.reset_index(drop=True), note
+
+
 class DemoEngine:
     def __init__(
         self,
@@ -342,24 +451,11 @@ class DemoEngine:
             raise ValueError('Duplicated Phase 2 window_id')
         if not manifest.groupby('subject_id').split.nunique().le(1).all():
             raise ValueError('Participant split leakage in Phase 2 manifest')
-        val = manifest.loc[manifest.split.eq('val')].copy()
-        self.validation_note = ''
-        frozen_path = self.phase2 / 'phase3_rebuilt_windows' / 'quick_validation_window_ids.csv'
-        if frozen_path.is_file():
-            frozen = pd.read_csv(frozen_path)
-            if 'window_id' not in frozen or not frozen.window_id.is_unique:
-                raise ValueError('Invalid frozen Phase 3 validation IDs')
-            idx = val.set_index('window_id', drop=False)
-            if not set(frozen.window_id).issubset(set(idx.index)):
-                raise ValueError('Frozen Phase 3 IDs are not all Validation windows')
-            val = idx.loc[frozen.window_id.tolist()].reset_index(drop=True)
-            self.validation_note = f'Frozen Phase 3 Validation windows: {len(val)}.'
-        else:
-            # Still hold out Train/Test; this fallback is disclosed and never presented as fixed Phase 3 masks.
-            val = val.sort_values('window_id').head(60).reset_index(drop=True)
-            self.validation_note = 'Phase 3 frozen ID list missing: using first 60 VALIDATION windows for demo only.'
+        # Restore frozen Phase 3 rows directly: old IDs may be missing from the
+        # current Phase 2 manifest, even when their .npy data is still present.
+        val, self.validation_note = _restore_demo_validation(self.phase2, manifest)
         if val.empty:
-            raise ValueError('No validation windows')
+            raise ValueError('No saved validation windows are available')
         self.rows = {int(row['window_id']): row for row in val.to_dict('records')}
         self.row_choices = [(f"{row['activity']} | window {int(row['window_id'])}",
                              int(row['window_id'])) for row in val.to_dict('records')]
@@ -428,11 +524,7 @@ class DemoEngine:
     @lru_cache(maxsize=96)
     def load_raw(self, window_id: int) -> np.ndarray:
         row = self.rows[int(window_id)]
-        absolute = (self.phase2 / str(row['array_relative_path'])).resolve()
-        try:
-            absolute.relative_to(self.phase2)
-        except ValueError as exc:
-            raise ValueError('Data manifest points outside Phase 2 directory') from exc
+        absolute = _resolve_phase2_trial_array(self.phase2, row['array_relative_path'])
         if not absolute.is_file():
             raise FileNotFoundError(f'Phase 2 trial array missing: {absolute}')
         start = int(row['start_frame_index'])
@@ -656,7 +748,8 @@ class DemoEngine:
             f'**OpenSim:** {osim_status}  \n'
             '**Important:** Rigid-only coverage can be below 100%; its errors apply only to predicted frames. '
             'The .osim anatomy baseline is **our reconstruction implementation**, NOT the dataset owner’s original IK algorithm.  \n'
-            '**Scope:** Offline validation demonstration, not a new Test result or real-time tracker.'
+            f'**Dataset note:** {self.validation_note}  \n'
+            '**Scope:** Offline demonstration, not a new Test result or real-time tracker.'
         )
         return fig_time, fig_3d, table, summary, str(out_file)
 
